@@ -7,7 +7,9 @@
 
 import { parse } from "smol-toml"
 import { join } from "path"
+import { homedir } from "os"
 import { rename } from "fs/promises"
+import { paiPath } from "../lib/paths"
 
 // ── Types ──
 
@@ -246,7 +248,7 @@ export async function spawnScript(command: string, timeoutMs = 60_000): Promise<
   const proc = Bun.spawn(["bash", "-c", command], {
     stdout: "pipe",
     stderr: "pipe",
-    cwd: join(process.env.HOME ?? "~", ".claude", "PAI", "Pulse"),
+    cwd: paiPath("Pulse"),
     env: { ...process.env },
   })
 
@@ -269,7 +271,7 @@ export async function spawnClaude(prompt: string, opts: { model: string; timeout
   //      OAuth/keychain entirely. That was the root cause of the Apr 2026 Haiku
   //      $22.66 line item on the Anthropic invoice (heartbeat + tasks + memory
   //      consolidation all used --bare, all billed API).
-  //   2. Strip ANTHROPIC_API_KEY from env — bun auto-loads ~/.claude/.env, and if the
+  //   2. Strip ANTHROPIC_API_KEY from env — bun auto-loads $CLAUDE_CONFIG_DIR/.env, and if the
   //      key is present `claude` CLI prefers it over subscription even without
   //      --bare. Mirrors PAI/TOOLS/Inference.ts:114.
   // Flag set mirrors Inference.ts: --tools '' and --setting-sources '' keep the
@@ -283,9 +285,9 @@ export async function spawnClaude(prompt: string, opts: { model: string; timeout
     "--setting-sources", "",
     "--system-prompt", "",
   ]
-  const claudePath = Bun.which("claude") ?? join(process.env.HOME ?? "~", ".local", "bin", "claude")
+  const claudePath = Bun.which("claude") ?? join(homedir(), ".local", "bin", "claude")
 
-  const env: Record<string, string> = { ...process.env, HOME: process.env.HOME ?? "" } as Record<string, string>
+  const env: Record<string, string> = { ...process.env, HOME: homedir() } as Record<string, string>
   delete env.ANTHROPIC_API_KEY
 
   const proc = Bun.spawn([claudePath, ...args], {

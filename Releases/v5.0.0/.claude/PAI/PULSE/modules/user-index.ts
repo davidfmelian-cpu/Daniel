@@ -1,18 +1,8 @@
 /**
  * UserIndex — Life OS USER/ indexer and Pulse module.
- *
- * Walks ~/.claude/PAI/USER/, parses frontmatter + body of every .md file,
- * computes derived fields (staleness, completeness, item_count, preview),
- * and writes a typed JSON index at Pulse/state/user-index.json.
- *
- * Consumed by Pulse dashboard (/life, /health, /finances, ...), Daemon
- * aggregator (via publish_feed), and Interview skill (via interview_gaps).
- *
  * Spec: PAI/DOCUMENTATION/LifeOs/LifeOsSchema.md
  *
- * Usage:
- *   # As a Pulse module: registered in PULSE.toml, start()/stop() lifecycle
- *   # Standalone CLI:
+ * Standalone CLI:
  *   bun run Pulse/modules/user-index.ts              # full scan + write
  *   bun run Pulse/modules/user-index.ts --stats      # summary only
  *   bun run Pulse/modules/user-index.ts --query <p>  # inspect single file
@@ -21,11 +11,11 @@
 
 import { readFileSync, writeFileSync, statSync, readdirSync, mkdirSync, existsSync, watch } from "fs"
 import { join, relative, basename, dirname } from "path"
+import { getPaiDir, getUserDir, paiPath } from "../../lib/paths"
 
-const HOME = process.env.HOME ?? ""
-const PAI_DIR = process.env.PAI_DIR || join(HOME, ".claude", "PAI")
-const USER_DIR = join(PAI_DIR, "USER")
-const STATE_DIR = join(PAI_DIR, "Pulse", "state")
+const PAI_DIR = getPaiDir()
+const USER_DIR = getUserDir()
+const STATE_DIR = paiPath("Pulse", "state")
 const INDEX_PATH = join(STATE_DIR, "user-index.json")
 const MODULE_NAME = "user-index"
 

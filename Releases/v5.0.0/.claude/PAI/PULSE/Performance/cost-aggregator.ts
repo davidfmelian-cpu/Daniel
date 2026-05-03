@@ -1,21 +1,15 @@
 #!/usr/bin/env bun
 /**
  * Cost Aggregator — scans Claude Code session JSONLs for token usage data
- * and computes per-session costs.
- *
- * Data source: ~/.claude/projects/{project}/{uuid}.jsonl
- * Output: MEMORY/OBSERVABILITY/session-costs.jsonl
- *
- * Runs incrementally: tracks last scan time, only processes new/modified files.
- * Called by Pulse cron every 15 minutes or directly for initial scan.
+ * and computes per-session costs. Incremental: tracks last scan time.
  */
 
 import { join, basename, dirname } from "path"
 import { existsSync, readFileSync, writeFileSync, appendFileSync, readdirSync, statSync, mkdirSync } from "fs"
+import { getPaiDir, paiPath, getClaudeDir } from "../../lib/paths"
 
-const HOME = process.env.HOME ?? ""
-const PAI_DIR = join(HOME, ".claude", "PAI")
-const PROJECTS_DIR = join(HOME, ".claude", "projects")
+const PAI_DIR = getPaiDir()
+const PROJECTS_DIR = join(getClaudeDir(), "projects")
 const OUTPUT_FILE = join(PAI_DIR, "MEMORY", "OBSERVABILITY", "session-costs.jsonl")
 const STATE_FILE = join(PAI_DIR, "Pulse", "Performance", "aggregator-state.json")
 

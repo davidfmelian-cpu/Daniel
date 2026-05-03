@@ -4,6 +4,9 @@
 
 set -euo pipefail
 
+# shellcheck source=PAI/lib/paths.sh
+. "${CLAUDE_CONFIG_DIR:-${HOME:?HOME unset}/.claude}/PAI/lib/paths.sh"
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HOME_DIR="$HOME"
 APP_NAME="PAI Pulse"
@@ -63,12 +66,16 @@ echo "  Installed $APP_DEST"
 # Step 6: Install and load launchd plist
 echo "[6/6] Installing LaunchAgent..."
 
-# Substitute __HOME__ placeholder with actual home directory
-sed "s|__HOME__|$HOME_DIR|g" "$PLIST_SRC" > "$PLIST_DST"
+# Substitute placeholders with resolved env-rooted paths
+sed -e "s|__HOME__|$HOME_DIR|g" \
+    -e "s|__CLAUDE_CONFIG_DIR__|$CLAUDE_CONFIG_DIR|g" \
+    -e "s|__PAI_DIR__|$PAI_DIR|g" \
+    -e "s|__PULSE_DIR__|$PAI_DIR/PULSE|g" \
+    "$PLIST_SRC" > "$PLIST_DST"
 echo "  Installed $PLIST_DST"
 
 # Ensure logs directory exists
-mkdir -p "$HOME_DIR/.claude/PAI/PULSE/logs"
+mkdir -p "$PAI_DIR/PULSE/logs"
 
 launchctl load "$PLIST_DST"
 echo "  Loaded $PLIST_LABEL"

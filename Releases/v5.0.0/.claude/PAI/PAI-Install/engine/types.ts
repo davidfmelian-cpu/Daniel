@@ -60,8 +60,12 @@ export interface DetectionResult {
   };
   timezone: string;
   homeDir: string;
-  paiDir: string; // resolved ~/.claude
-  configDir: string; // resolved ~/.claude/PAI
+  /** Claude Code config root: $CLAUDE_CONFIG_DIR or ~/.claude (resolved). */
+  claudeConfigDir: string;
+  /** PAI data root: $PAI_DIR or ${claudeConfigDir}/PAI (resolved). */
+  paiDir: string;
+  /** Third-domain credentials store: $PAI_CONFIG_DIR or ~/.config/PAI (resolved). */
+  configDir: string;
 }
 
 export interface ExistingUserContentDetection {
@@ -150,7 +154,15 @@ export interface InstallState {
 
   // Detection cache
   detection: DetectionResult | null;
+  /** Backup of the existing claudeConfigDir (sibling, e.g. ~/.claude.backup-<ts>). */
   backupPath?: string;
+  /**
+   * Backup of the existing paiDir when cross-domain split is configured
+   * (paiDir != ${claudeConfigDir}/PAI). Sibling of paiDir, e.g.
+   * /a/PAI.backup-<ts>. Unset under default config — backupPath then
+   * already covers PAI data via the claude-home backup.
+   */
+  paiBackupPath?: string;
 
   // Collected data
   collected: {

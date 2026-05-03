@@ -7,8 +7,9 @@
 import { execSync } from "child_process";
 import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
-import { join } from "path";
+import { basename, dirname, join } from "path";
 import type { DetectionResult, ExistingUserContentDetection } from "./types";
+import { resolveInstallPaths, type ResolveOptions } from "./paths";
 
 function tryExec(cmd: string): string | null {
   try {
@@ -88,12 +89,16 @@ function detectExisting(
     result.paiInstalled = true;
   }
 
-  // Check for backup directories
+  // Check for backup directories — siblings of the configured Claude home.
+  // Default ~/.claude → ~/.claude-backup etc.; CLAUDE_CONFIG_DIR=/opt/claude
+  // → /opt/claude-backup etc.
+  const claudeParent = dirname(paiDir);
+  const claudeBase = basename(paiDir);
   const backupPatterns = [
-    join(home, ".claude-backup"),
-    join(home, ".claude-old"),
-    join(home, ".claude-BACKUP"),
-    join(home, ".claude.bak"),
+    join(claudeParent, `${claudeBase}-backup`),
+    join(claudeParent, `${claudeBase}-old`),
+    join(claudeParent, `${claudeBase}-BACKUP`),
+    join(claudeParent, `${claudeBase}.bak`),
   ];
   for (const bp of backupPatterns) {
     if (existsSync(bp)) {
@@ -334,10 +339,14 @@ function detectVoice(): DetectionResult["voice"] {
 
 /**
  * Run full system detection. Safe, read-only, non-destructive.
+ *
+ * `opts` carries CLI-flag overrides for the install location; env vars and
+ * defaults are resolved by `resolveInstallPaths`. Pass `{}` (or omit) for
+ * env+default behavior.
  */
-export function detectSystem(): DetectionResult {
+export function detectSystem(opts: ResolveOptions = {}): DetectionResult {
   const home = homedir();
-  const paiDir = join(home, ".claude");
+  const { claudeConfigDir, paiDir } = resolveInstallPaths(opts);
   const configDir = process.env.PAI_CONFIG_DIR || join(home, ".config", "PAI");
 
   return {
@@ -353,11 +362,12 @@ export function detectSystem(): DetectionResult {
         path: tryExec("which brew") || undefined,
       },
     },
-    existing: detectExisting(home, paiDir, configDir),
+    existing: detectExisting(home, claudeConfigDir, configDir),
     principal: detectPrincipal(),
     voice: detectVoice(),
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     homeDir: home,
+    claudeConfigDir,
     paiDir,
     configDir,
   };

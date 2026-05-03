@@ -12,6 +12,7 @@ import type { InstallState, EngineEventHandler, DetectionResult, ExistingUserCon
 import { PAI_VERSION, ALGORITHM_VERSION, DEFAULT_VOICES } from "./types";
 import { detectSystem, detectExistingUserContent, scanApiKeys, validateElevenLabsKey } from "./detect";
 import { generateSettingsJson } from "./config-gen";
+import { getClaudeDir, getPaiDir } from "../../lib/paths";
 
 type ChoiceOption = {
   label: string;
@@ -80,9 +81,9 @@ function isPlaceholderValue(value: string): boolean {
   return /^\{.+\}$/.test(value) || /^e\.g\./i.test(value.trim()) || PLACEHOLDER_LITERALS.has(value.trim());
 }
 
-function computeBackupPath(home: string): string {
+function computeBackupPath(claudeConfigDir: string): string {
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
-  return join(home, `.claude.backup-${ts}`);
+  return `${claudeConfigDir}.backup-${ts}`;
 }
 
 async function emitSectionHeader(
@@ -282,24 +283,30 @@ function findKeyInBackupDirs(keyName: string): { path: string; value: string }[]
  */
 function inventoryExistingConfig(): { signals: string[] } {
   const home = homedir();
+  const claudeDir = getClaudeDir();
+  const claudeParent = dirname(claudeDir);
+  const claudeBase = basename(claudeDir);
   const signals: string[] = [];
-  // (1) `~/.config/PAI/.env` — outside `~/.claude/`, often holds the prior key.
+  // (1) `~/.config/PAI/.env` — outside the Claude home, often holds the prior key.
   const configEnv = join(home, ".config", "PAI", ".env");
   if (readKeyFromFile(configEnv, "ELEVENLABS_API_KEY")) {
     signals.push(`ElevenLabs key in ${configEnv.replace(home, "~")}`);
   }
-  // (2) Every `.claude*` directory in $HOME EXCEPT `~/.claude/` itself.
-  //     Pattern matches `.claude.bak`, `.claude-bak`, `.claude.backup.20260101`,
-  //     `.claude.previous`, `.claude_old`, `.claude20251215`, etc.
+  // (2) Every sibling of the Claude home with a name extending the Claude
+  //     base name. Default config: walk $HOME for `.claude*` entries other
+  //     than `.claude`. Custom CLAUDE_CONFIG_DIR=/opt/claude: walk /opt for
+  //     `claude*` entries other than `claude`. Pattern matches `.bak`,
+  //     `-bak`, `.backup.<ts>`, `.previous`, `_old`, etc. as suffixes.
   try {
-    for (const entry of readdirSync(home)) {
-      if (!entry.startsWith(".claude") || entry === ".claude") continue;
-      for (const candidate of [join(home, entry, ".env"), join(home, entry, ".config", "PAI", ".env")]) {
+    for (const entry of readdirSync(claudeParent)) {
+      if (!entry.startsWith(claudeBase) || entry === claudeBase) continue;
+      const entryDir = join(claudeParent, entry);
+      for (const candidate of [join(entryDir, ".env"), join(entryDir, ".config", "PAI", ".env")]) {
         if (readKeyFromFile(candidate, "ELEVENLABS_API_KEY")) {
           signals.push(`ElevenLabs key in ${candidate.replace(home, "~")}`);
         }
       }
-      const settingsPath = join(home, entry, "settings.json");
+      const settingsPath = join(entryDir, "settings.json");
       if (existsSync(settingsPath)) {
         try {
           const settings = JSON.parse(readFileSync(settingsPath, "utf-8"));
@@ -310,7 +317,7 @@ function inventoryExistingConfig(): { signals: string[] } {
         } catch { /* malformed settings.json — skip */ }
       }
     }
-  } catch { /* permission errors on home listing — return what we have */ }
+  } catch { /* permission errors on parent listing — return what we have */ }
   return { signals };
 }
 
@@ -474,14 +481,15 @@ function copyOverwriteTemplates(src: string, dst: string): { copied: number; fai
  */
 async function migrateUserContext(
   paiDir: string,
+  claudeDir: string,
   emit: EngineEventHandler
 ): Promise<void> {
-  const newUserDir = join(paiDir, "PAI", "USER");
+  const newUserDir = join(paiDir, "USER");
   if (!existsSync(newUserDir)) return; // PAI/USER/ not set up yet
 
   const legacyPaths = [
-    join(paiDir, "skills", "PAI", "USER"),   // v2.5–v3.0
-    join(paiDir, "skills", "CORE", "USER"),  // v2.4 and earlier
+    join(claudeDir, "skills", "PAI", "USER"),   // v2.5–v3.0
+    join(claudeDir, "skills", "CORE", "USER"),  // v2.4 and earlier
   ];
 
   for (const legacyDir of legacyPaths) {
@@ -553,7 +561,7 @@ export async function migrateUserContentFromBackup(
     return;
   }
 
-  const targetUserDir = join(state.detection?.paiDir || join(homedir(), ".claude"), "PAI", "USER");
+  const targetUserDir = join(state.detection?.paiDir || getPaiDir(), "USER");
   if (!existsSync(targetUserDir)) mkdirSync(targetUserDir, { recursive: true });
 
   const entries =
@@ -608,7 +616,7 @@ export async function moveExistingClaudeToBackup(
 ): Promise<void> {
   if (!state.backupPath) return;
 
-  const claudeDir = state.detection?.paiDir || join(homedir(), ".claude");
+  const claudeDir = state.detection?.claudeConfigDir || getClaudeDir();
   if (!existsSync(claudeDir) || !pathLooksLikeExistingClaudeRoot(claudeDir)) return;
 
   try {
@@ -616,11 +624,11 @@ export async function moveExistingClaudeToBackup(
     cpSync(claudeDir, state.backupPath, { recursive: true });
     await emit({
       event: "message",
-      content: `Copied existing ~/.claude to ${state.backupPath.replace(homedir(), "~")} before installing the fresh tree.`,
+      content: `Copied existing ${claudeDir.replace(homedir(), "~")} to ${state.backupPath.replace(homedir(), "~")} before installing the fresh tree.`,
     });
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
-    await emit({ event: "message", content: `Could not back up ~/.claude before reinstall: ${reason}` });
+    await emit({ event: "message", content: `Could not back up ${claudeDir.replace(homedir(), "~")} before reinstall: ${reason}` });
     throw err instanceof Error ? err : new Error(reason);
   }
 
@@ -658,8 +666,47 @@ export async function moveExistingClaudeToBackup(
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      await emit({ event: "message", content: `Could not fully clear ~/.claude/PAI before reinstall: ${reason}` });
+      await emit({ event: "message", content: `Could not fully clear ${paiRoot.replace(homedir(), "~")} before reinstall: ${reason}` });
     }
+  }
+}
+
+/**
+ * Mirror of moveExistingClaudeToBackup for the PAI domain. Only fires when
+ * cross-domain split is configured (state.paiBackupPath set in
+ * runSystemDetect). Backs up the existing paiDir to a sibling
+ * `${paiDir}.backup-<ts>` then clears its contents so the relocation in
+ * runRepository can write fresh content.
+ */
+export async function moveExistingPaiToBackup(
+  state: InstallState,
+  emit: EngineEventHandler
+): Promise<void> {
+  if (!state.paiBackupPath) return;
+
+  const paiDir = state.detection?.paiDir || getPaiDir();
+  if (!existsSync(paiDir)) return;
+
+  try {
+    mkdirSync(dirname(state.paiBackupPath), { recursive: true });
+    cpSync(paiDir, state.paiBackupPath, { recursive: true });
+    await emit({
+      event: "message",
+      content: `Copied existing PAI data to ${state.paiBackupPath.replace(homedir(), "~")} before installing the fresh tree.`,
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    await emit({ event: "message", content: `Could not back up PAI data before reinstall: ${reason}` });
+    throw err instanceof Error ? err : new Error(reason);
+  }
+
+  // Clear the configured paiDir so the relocation step in runRepository
+  // writes fresh content. The backup we just made preserves the prior data.
+  try {
+    rmSync(paiDir, { recursive: true, force: true });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    await emit({ event: "message", content: `Could not fully clear ${paiDir.replace(homedir(), "~")} before reinstall: ${reason}` });
   }
 }
 
@@ -688,18 +735,27 @@ export async function runSystemDetect(
   // Determine install type
   if (detection.existing.paiInstalled) {
     state.installType = "upgrade";
-    state.backupPath = computeBackupPath(detection.homeDir);
+    state.backupPath = computeBackupPath(detection.claudeConfigDir);
+    // Cross-domain split: also schedule a separate backup for paiDir so
+    // existing PAI data isn't lost when the relocation step in
+    // runRepository wipes the configured paiDir.
+    const defaultPaiUnderClaude = join(detection.claudeConfigDir, "PAI");
+    if (detection.paiDir !== defaultPaiUnderClaude && existsSync(detection.paiDir)) {
+      state.paiBackupPath = computeBackupPath(detection.paiDir);
+    }
     await emitSectionHeader(
       emit,
       "EXISTING-INSTALLATION-FOUND",
       "EXISTING INSTALLATION FOUND",
-      `Will copy ~/.claude → ${state.backupPath.replace(detection.homeDir, "~")} before installing fresh`
+      state.paiBackupPath
+        ? `Will copy ${detection.claudeConfigDir.replace(detection.homeDir, "~")} → ${state.backupPath.replace(detection.homeDir, "~")} and ${detection.paiDir.replace(detection.homeDir, "~")} → ${state.paiBackupPath.replace(detection.homeDir, "~")} before installing fresh`
+        : `Will copy ${detection.claudeConfigDir.replace(detection.homeDir, "~")} → ${state.backupPath.replace(detection.homeDir, "~")} before installing fresh`
     );
 
     const consent = getChoice
       ? await getChoice(
           "backup-and-scan-consent",
-          `Found existing PAI installation (v${detection.existing.paiVersion || "unknown"}). I'll copy ~/.claude to ${state.backupPath.replace(detection.homeDir, "~")} (your old install stays there until you remove it manually), then install a fresh tree.\n\nHow much of the old install should I read for pre-fill and migration?`,
+          `Found existing PAI installation (v${detection.existing.paiVersion || "unknown"}). I'll copy ${detection.claudeConfigDir.replace(detection.homeDir, "~")} to ${state.backupPath.replace(detection.homeDir, "~")}${state.paiBackupPath ? ` and ${detection.paiDir.replace(detection.homeDir, "~")} to ${state.paiBackupPath.replace(detection.homeDir, "~")}` : ""} (your old install stays there until you remove it manually), then install a fresh tree.\n\nHow much of the old install should I read for pre-fill and migration?`,
           [
             {
               label: "Yes — full scan and migrate USER content",
@@ -1081,13 +1137,35 @@ const BUNDLE_COPY_EXCLUDES = new Set([
   ".quote-cache",
 ]);
 
-function detectLocalBundle(): string | null {
-  const bundleRoot = process.env.PAI_BUNDLE_DIR;
-  if (!bundleRoot || !existsSync(bundleRoot)) return null;
+function bundleRootHasMarkers(root: string): boolean {
+  if (!existsSync(root)) return false;
   for (const marker of BUNDLE_MARKERS) {
-    if (!existsSync(join(bundleRoot, marker))) return null;
+    if (!existsSync(join(root, marker))) return false;
   }
-  return bundleRoot;
+  return true;
+}
+
+function detectLocalBundle(): string | null {
+  // 1. Explicit env override always wins.
+  const fromEnv = process.env.PAI_BUNDLE_DIR;
+  if (fromEnv && bundleRootHasMarkers(fromEnv)) {
+    return fromEnv;
+  }
+  // 2. Auto-detect: walk up from this script's directory looking for a
+  //    parent that has all bundle markers. This catches the common case
+  //    where users run `bun PAI/PAI-Install/main.ts` from a checked-out
+  //    bundle without setting PAI_BUNDLE_DIR. Capped at 12 levels to
+  //    prevent runaway scans on systems with deeply-nested checkouts.
+  let current = import.meta.dir;
+  for (let i = 0; i < 12; i++) {
+    if (bundleRootHasMarkers(current)) {
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) break; // filesystem root
+    current = parent;
+  }
+  return null;
 }
 
 function copyBundleTree(
@@ -1152,20 +1230,27 @@ export async function runRepository(
   state: InstallState,
   emit: EngineEventHandler
 ): Promise<void> {
+  const claudeDir = state.detection?.claudeConfigDir || getClaudeDir();
+  const paiDir   = state.detection?.paiDir || getPaiDir();
+  const claudeDisplay = claudeDir.replace(homedir(), "~");
+  const paiDisplay = paiDir.replace(homedir(), "~");
+  const treeDescription = paiDir === join(claudeDir, "PAI")
+    ? `Laying down a fresh ${claudeDisplay} tree and restoring any consented content`
+    : `Laying down a fresh ${claudeDisplay} tree (PAI data at ${paiDisplay}) and restoring any consented content`;
   await emit({ event: "step_start", step: "repository" });
   await emitSectionHeader(
     emit,
     "INSTALLING-THE-PAI-TREE",
     "INSTALLING THE PAI TREE",
-    "Laying down a fresh ~/.claude tree and restoring any consented content",
+    treeDescription,
     5
   );
-  const paiDir = state.detection?.paiDir || join(homedir(), ".claude");
 
   await moveExistingClaudeToBackup(state, emit);
+  await moveExistingPaiToBackup(state, emit);
 
-  if (!existsSync(paiDir)) {
-    mkdirSync(paiDir, { recursive: true });
+  if (!existsSync(claudeDir)) {
+    mkdirSync(claudeDir, { recursive: true });
   }
 
   // The backup we just created IS a complete v5 bundle (it's a copy of the
@@ -1186,16 +1271,24 @@ export async function runRepository(
     }
   }
 
-  const localBundle = detectLocalBundle();
+  // Safety: if the auto-detected bundle equals the install destination,
+  // ignore it — copying claudeDir to itself would either loop or wipe
+  // the in-progress install. Falls through to git clone in that case.
+  const detectedBundle = detectLocalBundle();
+  const localBundle = detectedBundle && detectedBundle !== claudeDir ? detectedBundle : null;
   let bundleInstalled = false;
 
+  // The bundle is a claude-home layout (top-level CLAUDE.md, settings.json,
+  // hooks/, skills/, agents/, plus a PAI/ subdirectory). Install at
+  // claudeDir; the PAI subtree is relocated below if the user configured
+  // paiDir to a non-default location (cross-domain split).
   if (localBundle) {
     await emit({
       event: "message",
       content: `Local v5 bundle detected at ${localBundle}. Installing from bundle (skipping git clone).`,
     });
     try {
-      const stats = await installFromLocalBundle(localBundle, paiDir, emit);
+      const stats = await installFromLocalBundle(localBundle, claudeDir, emit);
       await emit({
         event: "message",
         content: `Installed ${stats.files} files from local bundle (${(stats.bytes / 1024 / 1024).toFixed(1)} MB).`,
@@ -1219,7 +1312,7 @@ export async function runRepository(
     await emit({ event: "progress", step: "repository", percent: 20, detail: "Cloning PAI repository..." });
 
     const cloneResult = tryExec(
-      `git clone https://github.com/danielmiessler/PAI.git "${paiDir}" 2>&1`,
+      `git clone https://github.com/danielmiessler/PAI.git "${claudeDir}" 2>&1`,
       120000
     );
 
@@ -1228,34 +1321,82 @@ export async function runRepository(
     } else {
       await emit({ event: "progress", step: "repository", percent: 50, detail: "Directory exists, trying alternative approach..." });
 
-      const initResult = tryExec(`cd "${paiDir}" && git init && git remote add origin https://github.com/danielmiessler/PAI.git && git fetch origin && git checkout -b main origin/main 2>&1`, 120000);
+      const initResult = tryExec(`cd "${claudeDir}" && git init && git remote add origin https://github.com/danielmiessler/PAI.git && git fetch origin && git checkout -b main origin/main 2>&1`, 120000);
       if (initResult !== null) {
         await emit({ event: "message", content: "PAI repository initialized and synced." });
       } else {
         await emit({
           event: "message",
-          content: "Could not clone PAI repo automatically. You can clone it manually later: git clone https://github.com/danielmiessler/PAI.git ~/.claude",
+          content: `Could not clone PAI repo automatically. You can clone it manually later: git clone https://github.com/danielmiessler/PAI.git ${claudeDir}`,
         });
       }
     }
   }
 
+  // Cross-domain split: if paiDir was set to a location outside the default
+  // ${claudeDir}/PAI, relocate the bundle's PAI subtree there. The runtime
+  // lib resolves PAI_DIR via env so consumers find it at the new location.
+  // Any prior content at paiDir was already backed up + cleared by
+  // moveExistingPaiToBackup above, so the destination is clean.
+  const bundlePaiDir = join(claudeDir, "PAI");
+  if (paiDir !== bundlePaiDir && existsSync(bundlePaiDir)) {
+    await emit({
+      event: "message",
+      content: `Relocating PAI data: ${bundlePaiDir} → ${paiDir}`,
+    });
+    const paiParent = dirname(paiDir);
+    if (!existsSync(paiParent)) mkdirSync(paiParent, { recursive: true });
+    cpSync(bundlePaiDir, paiDir, { recursive: true });
+    rmSync(bundlePaiDir, { recursive: true, force: true });
+  }
+
+  // Install runtime npm dependencies (yaml for security hooks, smol-toml /
+  // grammy / jose / minisearch / @anthropic-ai/claude-agent-sdk for Pulse,
+  // openai for TOOLS). The bundle ships package.json + bun.lock at
+  // claudeDir; without `bun install` here, hooks fail with
+  // "Cannot find package 'yaml'" and Pulse never binds :31337.
+  if (existsSync(join(claudeDir, "package.json"))) {
+    await emit({ event: "progress", step: "repository", percent: 95, detail: "Installing runtime dependencies (bun install)..." });
+    const installOk = await new Promise<boolean>((resolve) => {
+      const child = spawn("bun", ["install"], { cwd: claudeDir, stdio: ["ignore", "pipe", "pipe"] });
+      const timer = setTimeout(() => { child.kill(); resolve(false); }, 120000);
+      child.on("close", (code) => { clearTimeout(timer); resolve(code === 0); });
+      child.on("error", () => { clearTimeout(timer); resolve(false); });
+    });
+    if (installOk) {
+      await emit({ event: "message", content: "Runtime dependencies installed." });
+    } else {
+      await emit({
+        event: "message",
+        content: `bun install failed at ${claudeDir.replace(homedir(), "~")}. Hooks and Pulse may not work until you run it manually: cd ${claudeDir.replace(homedir(), "~")} && bun install`,
+      });
+    }
+  }
+
   // Create required directories regardless of clone result
-  const requiredDirs = [
+  const requiredPaiDirs = [
     "MEMORY",
     "MEMORY/STATE",
     "MEMORY/LEARNING",
     "MEMORY/WORK",
     "MEMORY/RELATIONSHIP",
     "MEMORY/VOICE",
+  ];
+  const requiredClaudeDirs = [
     "Plans",
     "hooks",
     "skills",
     "tasks",
   ];
 
-  for (const dir of requiredDirs) {
+  for (const dir of requiredPaiDirs) {
     const fullPath = join(paiDir, dir);
+    if (!existsSync(fullPath)) {
+      mkdirSync(fullPath, { recursive: true });
+    }
+  }
+  for (const dir of requiredClaudeDirs) {
+    const fullPath = join(claudeDir, dir);
     if (!existsSync(fullPath)) {
       mkdirSync(fullPath, { recursive: true });
     }
@@ -1271,7 +1412,7 @@ export async function runRepository(
     await migrateUserContentFromBackup(state, emit);
   }
 
-  await migrateUserContext(paiDir, emit);
+  await migrateUserContext(paiDir, claudeDir, emit);
 
   await emit({ event: "progress", step: "repository", percent: 100, detail: "Repository ready" });
   await emit({ event: "step_complete", step: "repository" });
@@ -1291,7 +1432,8 @@ export async function runConfiguration(
     "Writing settings, env files, aliases, and identity templates",
     6
   );
-  const paiDir = state.detection?.paiDir || join(homedir(), ".claude");
+  const claudeDir = state.detection?.claudeConfigDir || getClaudeDir();
+  const paiDir   = state.detection?.paiDir || getPaiDir();
   const configDir = state.detection?.configDir || join(homedir(), ".config", "PAI");
 
   // Generate settings.json
@@ -1310,7 +1452,35 @@ export async function runConfiguration(
     configDir,
   });
 
-  const settingsPath = join(paiDir, "settings.json");
+  const settingsPath = join(claudeDir, "settings.json");
+
+  // Bundle templates hardcode $HOME/.claude, ${HOME}/.claude, and ~/.claude
+  // (and /PAI) for the default install. Under custom CLAUDE_CONFIG_DIR /
+  // PAI_DIR, daemons and permission-rule globs would read the wrong path
+  // unless we rewrite to the resolved dirs at install time.
+  //
+  // $HOME / ${HOME} are executable forms — rewrite to absolute paths so the
+  // shell doesn't need to expand again. ~ is a display form (used in
+  // permission rules and security guidance prose) — rewrite to the
+  // tildified resolved path so the output stays human-readable.
+  const rewriteHomeRefs = (val: unknown): unknown => {
+    if (typeof val === "string") {
+      return val.replace(
+        /(\$\{HOME\}|\$HOME|~)\/\.claude(\/PAI)?/g,
+        (_m, prefix, pai) => {
+          const target = pai ? paiDir : claudeDir;
+          return prefix === "~" ? target.replace(homedir(), "~") : target;
+        }
+      );
+    }
+    if (Array.isArray(val)) return val.map(rewriteHomeRefs);
+    if (val && typeof val === "object") {
+      return Object.fromEntries(
+        Object.entries(val).map(([k, v]) => [k, rewriteHomeRefs(v)])
+      );
+    }
+    return val;
+  };
 
   // The release ships a complete settings.json with hooks, statusLine, spinnerVerbs, etc.
   // We only update user-specific fields — never overwrite the whole file.
@@ -1332,13 +1502,14 @@ export async function runConfiguration(
       if (!existing.contextFiles) existing.contextFiles = config.contextFiles;
       if (!existing.plansDirectory) existing.plansDirectory = config.plansDirectory;
       // Never touch: hooks, statusLine, spinnerVerbs, contextFiles (if present)
-      writeFileSync(settingsPath, JSON.stringify(existing, null, 2));
+      const rewritten = rewriteHomeRefs(existing);
+      writeFileSync(settingsPath, JSON.stringify(rewritten, null, 2));
     } catch {
       // Existing file is corrupt — write fresh as fallback
-      writeFileSync(settingsPath, JSON.stringify(config, null, 2));
+      writeFileSync(settingsPath, JSON.stringify(rewriteHomeRefs(config), null, 2));
     }
   } else {
-    writeFileSync(settingsPath, JSON.stringify(config, null, 2));
+    writeFileSync(settingsPath, JSON.stringify(rewriteHomeRefs(config), null, 2));
   }
   await emit({ event: "message", content: "settings.json generated." });
 
@@ -1350,7 +1521,7 @@ export async function runConfiguration(
   // lacked PAI/ALGORITHM/) with no LATEST file at all, and the statusline
   // displayed `ALG: —` forever. Always ensure both directory and a non-empty
   // LATEST exist by the time configuration completes.
-  const latestDir = join(paiDir, "PAI", "ALGORITHM");
+  const latestDir = join(paiDir, "ALGORITHM");
   const latestPath = join(latestDir, "LATEST");
   let latestExisting = "";
   try { latestExisting = readFileSync(latestPath, "utf-8").trim(); } catch {}
@@ -1390,14 +1561,14 @@ export async function runConfiguration(
       } catch { return 0; }
     };
 
-    const skillCount = countDirs(join(paiDir, "skills"), (name) =>
-      existsSync(join(paiDir, "skills", name, "SKILL.md")));
-    const hookCount = countFiles(join(paiDir, "hooks"), ".ts");
+    const skillCount = countDirs(join(claudeDir, "skills"), (name) =>
+      existsSync(join(claudeDir, "skills", name, "SKILL.md")));
+    const hookCount = countFiles(join(claudeDir, "hooks"), ".ts");
     const signalCount = countFiles(join(paiDir, "MEMORY", "LEARNING"), ".md");
-    const fileCount = countFiles(join(paiDir, "skills", "PAI", "USER"));
+    const fileCount = countFiles(join(claudeDir, "skills", "PAI", "USER"));
     // Count workflows by scanning skill Tools directories for .ts files
     let workflowCount = 0;
-    const skillsDir = join(paiDir, "skills");
+    const skillsDir = join(claudeDir, "skills");
     if (existsSync(skillsDir)) {
       try {
         for (const s of readdirSync(skillsDir, { withFileTypes: true })) {
@@ -1436,7 +1607,7 @@ export async function runConfiguration(
   const aiName = state.collected.aiName || "PAI";
   const principalName = state.collected.principalName || "User";
 
-  const claudeMdPath = join(paiDir, "CLAUDE.md");
+  const claudeMdPath = join(claudeDir, "CLAUDE.md");
   if (existsSync(claudeMdPath)) {
     try {
       const content = readFileSync(claudeMdPath, "utf-8")
@@ -1446,7 +1617,7 @@ export async function runConfiguration(
     } catch {}
   }
 
-  const daIdentityPath = join(paiDir, "PAI", "USER", "DA_IDENTITY.md");
+  const daIdentityPath = join(paiDir, "USER", "DA_IDENTITY.md");
   if (existsSync(daIdentityPath)) {
     try {
       const content = readFileSync(daIdentityPath, "utf-8")
@@ -1466,7 +1637,7 @@ export async function runConfiguration(
     } catch {}
   }
 
-  const principalIdPath = join(paiDir, "PAI", "USER", "PRINCIPAL_IDENTITY.md");
+  const principalIdPath = join(paiDir, "USER", "PRINCIPAL_IDENTITY.md");
   if (existsSync(principalIdPath)) {
     try {
       const content = readFileSync(principalIdPath, "utf-8")
@@ -1498,7 +1669,7 @@ export async function runConfiguration(
   // Voice server reads ~/.env, hooks read ~/.claude/.env
   if (existsSync(envPath)) {
     const symlinkPaths = [
-      join(paiDir, ".env"),         // ~/.claude/.env
+      join(claudeDir, ".env"),      // ~/.claude/.env
       join(homedir(), ".env"),      // ~/.env (voice server reads this)
     ];
     for (const symlinkPath of symlinkPaths) {
@@ -1519,25 +1690,43 @@ export async function runConfiguration(
     }
   }
 
-  // Set up shell alias (detect bash/zsh/fish)
+  // Set up shell alias + PAI_DIR export (detect bash/zsh/fish).
   await emit({ event: "progress", step: "configuration", percent: 80, detail: "Setting up shell alias..." });
 
   const userShell = process.env.SHELL || "/bin/zsh";
-  const rcFile = userShell.includes("bash") ? ".bashrc" : userShell.includes("fish") ? ".config/fish/config.fish" : ".zshrc";
+  const isFish = userShell.includes("fish");
+  const rcFile = userShell.includes("bash") ? ".bashrc" : isFish ? ".config/fish/config.fish" : ".zshrc";
   const rcPath = join(homedir(), rcFile);
-  const aliasLine = `alias pai='bun ${join(paiDir, "PAI", "Tools", "pai.ts")}'`;
+  // PAI_DIR is exported globally — it's a PAI-specific concept that
+  // direct TOOLS invocations need. CLAUDE_CONFIG_DIR is scoped to the
+  // `pai` alias only because exporting it globally would hijack
+  // vanilla `claude` invocations to PAI's config.
+  const paiTs = join(paiDir, "TOOLS", "pai.ts");
+  const block = isFish
+    ? [
+        `set -gx PAI_DIR ${paiDir}`,
+        `alias pai 'env CLAUDE_CONFIG_DIR=${claudeDir} bun ${paiTs}'`,
+      ].join("\n")
+    : [
+        `export PAI_DIR="${paiDir}"`,
+        `alias pai='CLAUDE_CONFIG_DIR="${claudeDir}" bun ${paiTs}'`,
+      ].join("\n");
   const marker = "# PAI alias";
 
   if (existsSync(rcPath)) {
     let content = readFileSync(rcPath, "utf-8");
-    // Remove any existing pai alias (old CORE or PAI paths, any marker variant)
-    content = content.replace(/^#\s*(?:PAI|CORE)\s*alias.*\n.*alias pai=.*\n?/gm, "");
-    content = content.replace(/^alias pai=.*\n?/gm, "");
-    // Add fresh alias
-    content = content.trimEnd() + `\n\n${marker}\n${aliasLine}\n`;
+    // Remove any existing PAI block (marker + optional exports + alias),
+    // covering all prior shapes the installer has shipped.
+    content = content.replace(/\n*# PAI alias\n(?:(?:export|set -gx) (?:CLAUDE_CONFIG_DIR|PAI_DIR)[^\n]*\n)*alias pai[ =][^\n]*\n?/g, "");
+    content = content.replace(/^#\s*(?:PAI|CORE)\s*alias.*\n.*alias pai[ =].*\n?/gm, "");
+    content = content.replace(/^alias pai[ =].*\n?/gm, "");
+    // Strip orphan PAI_DIR exports left from prior pai blocks (just in case).
+    content = content.replace(/^(?:export|set -gx) PAI_DIR[^\n]*\n?/gm, "");
+    // Add fresh block
+    content = content.trimEnd() + `\n\n${marker}\n${block}\n`;
     writeFileSync(rcPath, content);
   } else {
-    writeFileSync(rcPath, `${marker}\n${aliasLine}\n`);
+    writeFileSync(rcPath, `${marker}\n${block}\n`);
   }
 
   // Fix permissions
@@ -1577,7 +1766,7 @@ async function isPulseRunning(): Promise<boolean> {
 // Manage.sh substitutes __HOME__ in the public plist template, copies it to
 // ~/Library/LaunchAgents/com.pai.pulse.plist, and `launchctl load`s it.
 async function installPulse(paiDir: string, emit: EngineEventHandler): Promise<boolean> {
-  const pulseDir = join(paiDir, "PAI", "PULSE");
+  const pulseDir = join(paiDir, "PULSE");
   const manageScript = join(pulseDir, "manage.sh");
 
   if (!existsSync(manageScript)) {
@@ -1613,7 +1802,7 @@ async function installPulse(paiDir: string, emit: EngineEventHandler): Promise<b
     // Pulse plist installed but never bound :31337. Surface this as an install
     // failure rather than silently reporting success — the user will hit
     // mysterious 'voice not working' / 'pulse not starting' otherwise.
-    await emit({ event: "message", content: "Pulse plist installed but port 31337 did not bind within 10s. Check ~/.claude/PAI/PULSE/logs/pulse-stderr.log. Voice and dashboard will not work until this is resolved." });
+    await emit({ event: "message", content: `Pulse plist installed but port 31337 did not bind within 10s. Check ${join(paiDir, "PULSE", "logs", "pulse-stderr.log").replace(homedir(), "~")}. Voice and dashboard will not work until this is resolved.` });
     return false;
   } catch {
     await emit({ event: "message", content: "Could not install Pulse. Voice notifications will not be available." });
@@ -1632,7 +1821,7 @@ async function installPulse(paiDir: string, emit: EngineEventHandler): Promise<b
 // `manage.sh restart` is idempotent: unloads the launchd plist, kills any
 // stale `bun pulse.ts`, reloads, waits up to 10s for :31337 to bind.
 async function reloadPulse(paiDir: string, emit: EngineEventHandler): Promise<void> {
-  const manageScript = join(paiDir, "PAI", "PULSE", "manage.sh");
+  const manageScript = join(paiDir, "PULSE", "manage.sh");
   if (!existsSync(manageScript)) return;
   const homeLaunchAgent = join(homedir(), "Library", "LaunchAgents", "com.pai.pulse.plist");
   if (!existsSync(homeLaunchAgent)) return;
@@ -1650,7 +1839,7 @@ async function reloadPulse(paiDir: string, emit: EngineEventHandler): Promise<vo
 
 // Optional menu bar app — separate launchd plist + macOS .app bundle.
 async function installPulseMenuBar(paiDir: string, emit: EngineEventHandler): Promise<boolean> {
-  const menuBarInstall = join(paiDir, "PAI", "PULSE", "MenuBar", "install.sh");
+  const menuBarInstall = join(paiDir, "PULSE", "MenuBar", "install.sh");
   if (!existsSync(menuBarInstall)) {
     await emit({ event: "message", content: "Menu bar installer not found — skipping." });
     return false;
@@ -1673,7 +1862,7 @@ async function installPulseMenuBar(paiDir: string, emit: EngineEventHandler): Pr
       await emit({ event: "message", content: "Menu bar app installed — look for the Pulse icon in your menu bar." });
       return true;
     }
-    await emit({ event: "message", content: "Menu bar install did not complete. You can run it later: bash ~/.claude/PAI/PULSE/MenuBar/install.sh" });
+    await emit({ event: "message", content: `Menu bar install did not complete. You can run it later: bash ${join(paiDir, "PULSE", "MenuBar", "install.sh").replace(homedir(), "~")}` });
     return false;
   } catch {
     return false;
@@ -1689,6 +1878,12 @@ export async function runVoiceSetup(
   getInput: InputPrompt,
   getChoiceWithPreview?: ChoicePreviewPrompt
 ): Promise<void> {
+  const claudeDir = state.detection?.claudeConfigDir || getClaudeDir();
+  const paiDir   = state.detection?.paiDir || getPaiDir();
+  const claudeEnvDisplay = join(claudeDir, ".env").replace(homedir(), "~");
+  const pulseManageDisplay = join(paiDir, "PULSE", "manage.sh").replace(homedir(), "~");
+  const menuBarInstallDisplay = join(paiDir, "PULSE", "MenuBar", "install.sh").replace(homedir(), "~");
+
   await emit({ event: "step_start", step: "voice" });
   await emitSectionHeader(
     emit,
@@ -1715,7 +1910,7 @@ export async function runVoiceSetup(
     "scan-prior-config",
     "Look in backup directories and your prior PAI config for existing ElevenLabs voice IDs and API keys?",
     [
-      { label: "Yes — scan and let me confirm anything found", value: "yes", description: "Reads ~/.config/PAI/.env and any ~/.claude.bak / ~/.claude-bak / ~/.claude.backup.* / ~/.claude.previous etc. Per-item confirmation before anything is imported." },
+      { label: "Yes — scan and let me confirm anything found", value: "yes", description: `Reads ~/.config/PAI/.env and any backup sibling of ${claudeDir.replace(homedir(), "~")} (.bak / -bak / .backup.* / .previous etc.). Per-item confirmation before anything is imported.` },
       { label: "No — start completely fresh", value: "no", description: "Skip the scan. I'll either enter a new ElevenLabs key or skip voice entirely." },
     ],
     daName
@@ -1750,7 +1945,7 @@ export async function runVoiceSetup(
       await emit({ event: "progress", step: "voice", percent: 5, detail: "Checking existing ElevenLabs key locations..." });
       const candidate = findExistingEnvKey("ELEVENLABS_API_KEY");
       if (candidate) {
-        const useIt = await getChoice("confirm-active-key", `Found ElevenLabs API key in ~/.claude/.env or ~/.config/PAI/.env. Use it?`, [
+        const useIt = await getChoice("confirm-active-key", `Found ElevenLabs API key in ${claudeEnvDisplay} or ~/.config/PAI/.env. Use it?`, [
           { label: "Yes — validate and use", value: "yes" },
           { label: "No — skip this one", value: "no" },
         ], daName);
@@ -1823,10 +2018,8 @@ export async function runVoiceSetup(
 
   const hasElevenLabsKey = !!state.collected.elevenLabsKey;
   if (!hasElevenLabsKey) {
-    await emit({ event: "message", content: "No ElevenLabs key — voice will fall back to macOS text-to-speech. You can add a key later in ~/.claude/.env" });
+    await emit({ event: "message", content: `No ElevenLabs key — voice will fall back to macOS text-to-speech. You can add a key later in ${claudeEnvDisplay}` });
   }
-
-  const paiDir = state.detection?.paiDir || join(homedir(), ".claude");
 
   // ── Write ELEVENLABS_API_KEY to ~/.claude/.env BEFORE Pulse starts ──
   // Pulse loads .env at boot. If we install Pulse before writing the key,
@@ -1835,7 +2028,7 @@ export async function runVoiceSetup(
   // writes .env later. The fix: write the key now, then start Pulse.
   if (hasElevenLabsKey) {
     try {
-      const envPath = join(paiDir, ".env");
+      const envPath = join(claudeDir, ".env");
       let envContent = existsSync(envPath) ? readFileSync(envPath, "utf-8") : "";
       if (envContent.includes("ELEVENLABS_API_KEY=")) {
         envContent = envContent.replace(/ELEVENLABS_API_KEY=.*/, `ELEVENLABS_API_KEY=${state.collected.elevenLabsKey}`);
@@ -1843,7 +2036,7 @@ export async function runVoiceSetup(
         envContent = (envContent.trimEnd() + `\nELEVENLABS_API_KEY=${state.collected.elevenLabsKey}\n`).trimStart();
       }
       writeFileSync(envPath, envContent, { mode: 0o600 });
-      await emit({ event: "message", content: "ElevenLabs key written to ~/.claude/.env (Pulse will read it on boot)." });
+      await emit({ event: "message", content: `ElevenLabs key written to ${claudeEnvDisplay} (Pulse will read it on boot).` });
     } catch (err: any) {
       await emit({ event: "message", content: `Could not write .env: ${err?.message || err}. Voice may fall back to macOS say.` });
     }
@@ -1861,14 +2054,14 @@ export async function runVoiceSetup(
 
   const installPulseChoice = await getChoice("install-pulse", "Install Pulse as a system launchd service?", [
     { label: "Yes — install Pulse (recommended)", value: "yes", description: "Auto-starts on login. Voice + Dashboard + Observability." },
-    { label: "Skip — don't install Pulse now", value: "skip", description: "Voice notifications will not work until you run: bash ~/.claude/PAI/PULSE/manage.sh install" },
+    { label: "Skip — don't install Pulse now", value: "skip", description: `Voice notifications will not work until you run: bash ${pulseManageDisplay} install` },
   ], daName);
 
   let voiceServerReady = false;
   if (installPulseChoice === "yes") {
     voiceServerReady = await installPulse(paiDir, emit);
   } else {
-    await emit({ event: "message", content: "Pulse skipped. Voice not enabled — install later via: bash ~/.claude/PAI/PULSE/manage.sh install" });
+    await emit({ event: "message", content: `Pulse skipped. Voice not enabled — install later via: bash ${pulseManageDisplay} install` });
   }
 
   // ── Optional menu bar app (Y/n) — separate launchd plist + .app bundle ──
@@ -1882,13 +2075,13 @@ export async function runVoiceSetup(
     });
     const installMenuBarChoice = await getChoice("install-menubar", "Install the Pulse menu bar app?", [
       { label: "Yes — install menu bar app", value: "yes", description: "Adds an icon to your menu bar. Auto-starts on login." },
-      { label: "Skip — Pulse runs without menu bar", value: "skip", description: "Pulse keeps running. You can install the menu bar later: bash ~/.claude/PAI/PULSE/MenuBar/install.sh" },
+      { label: "Skip — Pulse runs without menu bar", value: "skip", description: `Pulse keeps running. You can install the menu bar later: bash ${menuBarInstallDisplay}` },
     ], daName);
 
     if (installMenuBarChoice === "yes") {
       await installPulseMenuBar(paiDir, emit);
     } else {
-      await emit({ event: "message", content: "Menu bar skipped. Install later: bash ~/.claude/PAI/PULSE/MenuBar/install.sh" });
+      await emit({ event: "message", content: `Menu bar skipped. Install later: bash ${menuBarInstallDisplay}` });
     }
   }
 
@@ -1985,7 +2178,7 @@ export async function runVoiceSetup(
 
   // ── Update settings.json with voice ID ──
   await emit({ event: "progress", step: "voice", percent: 60, detail: "Saving voice configuration..." });
-  const settingsPath = join(paiDir, "settings.json");
+  const settingsPath = join(claudeDir, "settings.json");
 
   if (existsSync(settingsPath)) {
     try {
@@ -2031,7 +2224,7 @@ export async function runVoiceSetup(
 
     // Ensure symlinks exist at both ~/.claude/.env and ~/.env
     const symlinkTargets = [
-      join(paiDir, ".env"),
+      join(claudeDir, ".env"),
       join(homedir(), ".env"),
     ];
     for (const sp of symlinkTargets) {
@@ -2161,7 +2354,7 @@ async function validateTelegramBotToken(token: string): Promise<TelegramValidati
 }
 
 async function restartPulse(paiDir: string): Promise<boolean> {
-  const manage = join(paiDir, "PAI", "PULSE", "manage.sh");
+  const manage = join(paiDir, "PULSE", "manage.sh");
   if (!existsSync(manage)) return false;
   return new Promise<boolean>((resolve) => {
     const child = spawn("bash", [manage, "restart"], { cwd: dirname(manage), stdio: ["ignore", "pipe", "pipe"] });
@@ -2188,6 +2381,11 @@ export async function runTelegramSetup(
   getChoice: (id: string, prompt: string, choices: { label: string; value: string; description?: string }[]) => Promise<string>,
   getInput: (id: string, prompt: string, type: "text" | "password" | "key", placeholder?: string) => Promise<string>
 ): Promise<void> {
+  const claudeDir = state.detection?.claudeConfigDir || getClaudeDir();
+  const paiDir   = state.detection?.paiDir || getPaiDir();
+  const claudeEnvDisplay = join(claudeDir, ".env").replace(homedir(), "~");
+  const pulseManageDisplay = join(paiDir, "PULSE", "manage.sh").replace(homedir(), "~");
+
   await emit({ event: "step_start", step: "telegram" });
   await emitSectionHeader(
     emit,
@@ -2207,16 +2405,14 @@ export async function runTelegramSetup(
 
   const wantsTelegram = await getChoice("telegram-enable", "Set up Telegram now?", [
     { label: "Yes — I have a bot token from BotFather", value: "yes" },
-    { label: "Skip — I'll set this up later (or never)", value: "skip", description: "Pulse runs fine without Telegram. Add later via ~/.claude/.env" },
+    { label: "Skip — I'll set this up later (or never)", value: "skip", description: `Pulse runs fine without Telegram. Add later via ${claudeEnvDisplay}` },
   ]);
 
   if (wantsTelegram !== "yes") {
-    await emit({ event: "message", content: "Skipped Telegram setup. Add later: TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS in ~/.claude/.env, then bash ~/.claude/PAI/PULSE/manage.sh restart" });
+    await emit({ event: "message", content: `Skipped Telegram setup. Add later: TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS in ${claudeEnvDisplay}, then bash ${pulseManageDisplay} restart` });
     skipStep(state, "telegram", "user-skipped");
     return;
   }
-
-  const paiDir = state.detection?.paiDir || join(homedir(), ".claude");
 
   // ── Step 1: Check primary .env locations (no permission needed) ──
   let token = findExistingEnvKey("TELEGRAM_BOT_TOKEN");
@@ -2307,10 +2503,10 @@ export async function runTelegramSetup(
   state.collected.telegramBotUsername = validation.username;
 
   try {
-    const envPath = join(paiDir, ".env");
+    const envPath = join(claudeDir, ".env");
     writeEnvKey(envPath, "TELEGRAM_BOT_TOKEN", token);
     writeEnvKey(envPath, "TELEGRAM_ALLOWED_USERS", allowedUsers);
-    await emit({ event: "message", content: "Telegram credentials written to ~/.claude/.env." });
+    await emit({ event: "message", content: `Telegram credentials written to ${claudeEnvDisplay}.` });
   } catch (err: any) {
     await emit({ event: "message", content: `Could not write .env: ${err?.message || err}. Telegram bot will not start.` });
     skipStep(state, "telegram", "env-write-failed");
@@ -2324,7 +2520,7 @@ export async function runTelegramSetup(
     event: "message",
     content: restarted
       ? `Pulse restarted. Telegram bot @${validation.username} is now polling.`
-      : `Pulse not restarted automatically — run: bash ~/.claude/PAI/PULSE/manage.sh restart`,
+      : `Pulse not restarted automatically — run: bash ${pulseManageDisplay} restart`,
   });
 
   await emit({ event: "step_complete", step: "telegram" });
